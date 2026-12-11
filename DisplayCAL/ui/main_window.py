@@ -230,6 +230,7 @@ from DisplayCAL.ui.colorimeter_correction_io import (
 )
 from DisplayCAL.ui.colorimeter_correction_window import CreateCorrectionWindow
 from DisplayCAL.ui.display_adjustment_window import DisplayAdjustmentWindow
+from DisplayCAL.ui.file_drop import FileDropTarget
 from DisplayCAL.ui.gamap_window import GamapWindow
 from DisplayCAL.ui.header_banner import (
     HEADER_BANNER_SIZE,
@@ -1430,6 +1431,15 @@ class MainWindow(BaseWindow):
         self.lut3d_path: str | None = None
 
         self._build_ui()
+        self._drop_target = FileDropTarget(
+            drophandlers={
+                ".cal": self._load_calibration_file,
+                ".icc": self._load_calibration_file,
+                ".icm": self._load_calibration_file,
+            },
+            parent=self,
+        )
+        self._drop_target.install_on(self)
         self.init_menubar()
         self._build_file_menu()
         self._build_options_menu()
@@ -5036,7 +5046,10 @@ class MainWindow(BaseWindow):
         active (``measurement_report_btn`` shown instead, matching wx's
         ``mr_btn_show = self.mr_settings_panel.IsShown()``).
         """
-        update_cal = self.calibration_update_cb.isChecked()
+        update_cal = (
+            self.calibration_update_cb.isEnabled()
+            and self.calibration_update_cb.isChecked()
+        )
         update_profile = update_cal and config.is_profile()
         enable_cal = not config.is_uncalibratable_display() and (
             self.interactive_adjustment_cb.isChecked()
@@ -5256,6 +5269,7 @@ class MainWindow(BaseWindow):
         """Push stored calibration config into the Calibration tab controls."""
         self._sync_check("calibration.interactive_display_adjustment")
         self._sync_check("calibration.update")
+        self.calibration_update_cb.setEnabled(self._current_cal_has_targ())
 
         self.whitepoint_colortemp_ctrl.setValue(
             int(_as_float(getcfg("whitepoint.colortemp")) or 6500)
@@ -10319,15 +10333,29 @@ class MainWindow(BaseWindow):
         self.calibration_file_ctrl.clear()
         self.calibration_file_ctrl.addItem(lang.getstr("settings.new"))
         for recent_cal in self.recent_cals[1:]:
-            self.calibration_file_ctrl.addItem(
-                lang.getstr(os.path.basename(recent_cal))
-            )
+            label = lang.getstr(os.path.basename(recent_cal))
+            if self._is_foreign_icc_profile(recent_cal):
+                label = f"{label} (ext)"
+            if (
+                selection.cal
+                and recent_cal == selection.cal
+                and getcfg("settings.changed")
+            ):
+                label = f"* {label}"
+            self.calibration_file_ctrl.addItem(label)
         if selection.cal:
             idx = calibration_file.index_fallback_ignorecase(
                 self.recent_cals, selection.cal
             )
             self.calibration_file_ctrl.setCurrentIndex(max(idx, 0))
-            self.calibration_file_ctrl.setToolTip(selection.cal)
+            if self._is_foreign_icc_profile(selection.cal):
+                tooltip = (
+                    f"{selection.cal}\n"
+                    "External profile (no DisplayCAL settings; current settings kept)"
+                )
+            else:
+                tooltip = selection.cal
+            self.calibration_file_ctrl.setToolTip(tooltip)
         else:
             self.calibration_file_ctrl.setCurrentIndex(0)
             self.calibration_file_ctrl.setToolTip("")
@@ -10414,8 +10442,11 @@ class MainWindow(BaseWindow):
         instrument_match = False
         has_instrument_id = False
         if is_profile:
-            calibration_file.apply_icc_profile_load_defaults(path, is_preset)
             options_dispcal, options_colprof = get_options_from_profile(profile)
+            if not options_dispcal and not options_colprof:
+                self._load_foreign_icc_profile(path, profile, silent=silent)
+                return
+            calibration_file.apply_icc_profile_load_defaults(path, is_preset)
             match = calibration_file.match_display_and_instrument(profile, self.worker)
             display_match = match.display_index is not None
             instrument_match = match.instrument_match
@@ -10468,6 +10499,7 @@ class MainWindow(BaseWindow):
 
         calibration_file.apply_calibration_options(options_dispcal, options_colprof)
         setcfg("calibration.file", path)
+        setcfg("settings.changed", 0)
         if b"CTI3" in ti3_lines:
             setcfg("testchart.file", path)
         calibration_file.apply_profile_b2a_flags_from_ti3(
@@ -10488,6 +10520,70 @@ class MainWindow(BaseWindow):
         self.update_controls()
         if is_profile or options_dispcal:
             self._apply_vcgt(path, silent=True)
+
+    @staticmethod
+    def _is_foreign_icc_profile(path: str | None) -> bool:
+        """Return True if ``path`` is an ICC profile without DisplayCAL settings."""
+        if not path or not os.path.isfile(path):
+            return False
+        ext = os.path.splitext(path)[-1].lower()
+        if ext not in calibration_file.ICCPROFILE_FILE_EXTENSIONS:
+            return False
+        try:
+            profile = ICCProfile(path, use_cache=True)
+        except (OSError, ICCProfileInvalidError):
+            return False
+        options_dispcal, options_colprof = get_options_from_profile(profile)
+        return not options_dispcal and not options_colprof
+
+    @staticmethod
+    def _current_cal_has_targ() -> bool:
+        """Return True unless ``calibration.file`` lacks ``targ``/``CIED``."""
+        cal = getcfg("calibration.file", False)
+        if not cal or not os.path.isfile(cal):
+            return True
+        ext = os.path.splitext(cal)[-1].lower()
+        if ext not in calibration_file.ICCPROFILE_FILE_EXTENSIONS:
+            return True
+        try:
+            profile = ICCProfile(cal, use_cache=True)
+        except (OSError, ICCProfileInvalidError):
+            return False
+        return bool(profile.tags.get("CIED") or profile.tags.get("targ"))
+
+    def _load_foreign_icc_profile(
+        self, path: str, profile: ICCProfile, *, silent: bool = False
+    ) -> None:
+        """Load an external ICC profile without overwriting current settings."""
+        meta = profile.tags.get("meta")
+        edid_md5 = (
+            meta.get("EDID_md5", {}).get("value") if isinstance(meta, dict) else None
+        )
+        if edid_md5 and not silent and self.worker.display_edid:
+            display_idx = max(
+                0,
+                min(len(self.worker.display_edid) - 1, getcfg("display.number") - 1),
+            )
+            current_hash = self.worker.display_edid[display_idx].get("hash")
+            if current_hash and edid_md5 != current_hash:
+                message_box.warning(
+                    self,
+                    self.windowTitle(),
+                    (
+                        f"The selected profile's display EDID ({edid_md5}) does not "
+                        "match the currently selected display."
+                    ),
+                )
+
+        setcfg("last_icc_path", path)
+        setcfg("calibration.file", path)
+        setcfg("settings.changed", 0)
+        writecfg()
+        self.update_controls()
+        if isinstance(profile.tags.get("vcgt"), VideoCardGammaType):
+            self._apply_vcgt(path, silent=True)
+        elif not config.is_virtual_display():
+            self._reset_video_lut()
 
     def _load_legacy_cal(
         self, path: str, ti3_lines: list[bytes], silent: bool = False

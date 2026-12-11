@@ -198,7 +198,7 @@ def parse_calibration_file(path: str) -> tuple[ICCProfile | None, list[bytes]]:
 
     targ = profile.tags.get("targ")
     if not (targ and isinstance(targ, Text)):
-        raise CalibrationFileError("profile.no_targ", path)
+        return profile, []
     with io.BytesIO(targ.tagData) as cal_data:
         return profile, [line.strip() for line in cal_data]
 

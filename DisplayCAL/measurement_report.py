@@ -298,12 +298,6 @@ def resolve_report_context(
             else:
                 message = str(exception)
             raise ReportSetupError(message) from exception
-        if profile.version >= 4 and not profile.convert_iccv4_tags_to_iccv2():
-            raise ReportSetupError(
-                "\n".join(
-                    [lang.getstr("profile.iccv4.unsupported"), profile.getDescription()]
-                )
-            )
         if i in (0, 1) and use_sim:
             if use_sim_as_output and profile.colorSpace == b"RGB":
                 if i == 0 and use_devlink:
@@ -330,6 +324,10 @@ def resolve_report_context(
     )
 
     mprof = (sim_profile if sim_profile else profile) if use_sim else None
+    if mprof and mprof.version >= 4:
+        if mprof.filename and os.path.isfile(mprof.filename):
+            mprof = ICCProfile(mprof.filename)
+        mprof.convert_iccv4_tags_to_iccv2()
     apply_map = (
         use_sim
         and mprof.colorSpace == b"RGB"
@@ -352,7 +350,7 @@ def resolve_report_context(
             xyz_bp = odata[0]
         else:
             xyz_bp = oprof.get_chardata_bkpt()
-            if xyz_bp:
+            if xyz_bp and "wtpt" in oprof.tags:
                 xyz_bp = [v * xyz_bp[1] for v in list(oprof.tags.wtpt.pcs.values())]
             else:
                 xyz_bp = [0, 0, 0]
@@ -364,10 +362,14 @@ def resolve_report_context(
                 gamma = colormath.xicc_tech_gamma(gamma, xyz_bp[1], outoffset)
         else:
             outoffset = 1.0
-            gamma = 0.0
+            gammas = []
             for channel in "rgb":
-                gamma += mprof.tags[f"{channel}TRC"].get_gamma()
-            gamma /= 3.0
+                trc_tag = mprof.tags.get(f"{channel}TRC")
+                if hasattr(trc_tag, "get_gamma"):
+                    g = trc_tag.get_gamma()
+                    if g:
+                        gammas.append(g)
+            gamma = sum(gammas) / len(gammas) if len(gammas) == 3 else 2.2
         r_xyz = list(mprof.tags.rXYZ.values())
         g_xyz = list(mprof.tags.gXYZ.values())
         b_xyz = list(mprof.tags.bXYZ.values())
@@ -681,7 +683,11 @@ def perform_self_check_lookup(
     _void, ti3, _void2 = worker.chart_lookup(
         ti1, oprof, pcs="x", intent="a", white_patches=0
     )
-    wtpt = list(oprof.tags.wtpt.values())
+    wtpt = (
+        list(oprof.tags.wtpt.values())
+        if "wtpt" in oprof.tags
+        else [0.9642, 1.0, 0.8249]
+    )
     if isinstance(oprof.tags.get("lumi"), XYZType):
         luminance = oprof.tags.lumi.Y
     else:
@@ -1238,7 +1244,11 @@ def finalize_measurement_report(
 
     worker.wrapup(False)
 
-    wtpt_profile_norm = tuple(n * 100 for n in list(profile.tags.wtpt.values()))
+    wtpt_profile_norm = (
+        tuple(n * 100 for n in list(profile.tags.wtpt.values()))
+        if "wtpt" in profile.tags
+        else (96.42, 100.0, 82.49)
+    )
     if isinstance(profile.tags.get("chad"), ChromaticAdaptionTag):
         w_x, w_y, w_z = profile.tags.chad.inverted() * wtpt_profile_norm
         wtpt_profile_norm = tuple((n / w_y) * 100.0 for n in (w_x, w_y, w_z))
@@ -1251,7 +1261,7 @@ def finalize_measurement_report(
     else:
         wtpt_profile = wtpt_profile_norm
 
-    if sim_profile and "chad" in sim_profile.tags:
+    if sim_profile and "chad" in sim_profile.tags and "wtpt" in sim_profile.tags:
         # NOTE: matches the original, which computes this but never uses it.
         wtpt_sim_profile_norm = tuple(  # noqa: F841
             n * 100 for n in list(sim_profile.tags.wtpt.values())
