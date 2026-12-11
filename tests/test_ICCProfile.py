@@ -19,6 +19,7 @@ from DisplayCAL.icc_profile import (
     GAMUT_VOLUME_SRGB,
     DictType,
     ICCProfile,
+    ICCProfileInvalidError,
     ICCProfileTag,
     MultiLocalizedUnicodeType,
     Text,
@@ -933,3 +934,38 @@ def test_issue_185_parsing_of_ref_srgb_profile_from_argyllcms(setup_argyll):
     icc_profile = ICCProfile(srgb_profile_path)
     # the following should not raise an error
     _ = icc_profile.get_info()
+
+
+BENQ_V4_PROFILE = "BenQ PD2700U-AC19BB79-F553-4582-B898-4247D669C2F1.icc"
+
+
+def test_non_utf8_profile_signature_raises_invalid_error(data_files):
+    """A non-UTF-8 'acsp' signature should raise ICCProfileInvalidError."""
+    data = bytearray(data_files[BENQ_V4_PROFILE].read_bytes())
+    data[36:40] = b"\xff\xfe\x00\x01"
+    with pytest.raises(ICCProfileInvalidError):
+        ICCProfile(bytes(data))
+
+
+def test_non_utf8_tag_signature_does_not_raise(data_files):
+    """A non-UTF-8 tag signature should be kept as-is when parsing and writing."""
+    original = data_files[BENQ_V4_PROFILE].read_bytes()
+    data = bytearray(original)
+    # Rename the first tag in the tag table to a non-UTF-8 signature
+    data[132:136] = b"\xff\xfe\x00\x01"
+    icc = ICCProfile(bytes(data))
+    signature = b"\xff\xfe\x00\x01".decode("latin-1")
+    assert signature in icc.tags
+    _ = icc.get_info()
+    # The renamed tag is written back with its original 4 signature bytes
+    written = icc.data
+    assert len(written) == len(original)
+    assert written[132:136] == b"\xff\xfe\x00\x01"
+
+
+def test_non_utf8_unknown_tag_type_signature_in_get_info(data_files):
+    """get_info() should not fail on an unknown tag type with non-UTF-8 bytes."""
+    icc = ICCProfile(data_files[BENQ_V4_PROFILE])
+    icc.tags["priv"] = ICCProfileTag(b"\xff\xfe\x00\x01\0\0\0\0", "priv")
+    info = icc.get_info()
+    assert any(isinstance(value, str) and "[8 Bytes]" in value for _name, value in info)

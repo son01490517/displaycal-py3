@@ -374,10 +374,9 @@ class ICCProfile:
             return
 
         if data[36:40] != b"acsp":
+            signature = data[36:40]
             raise ICCProfileInvalidError(
-                "Profile signature mismatch - expected 'acsp', found '"
-                + data[36:40].decode("utf-8")
-                + "'"
+                f"Profile signature mismatch - expected 'acsp', found {signature!r}"
             )
 
         # ICC profile
@@ -497,7 +496,7 @@ class ICCProfile:
 
         # Keep tag table order
         for tagSignature in self.tags:  # noqa: N806
-            tagTable[tagSignature] = tagSignature.encode()
+            tagTable[tagSignature] = tagSignature.encode("latin-1")
             if tagSignature not in tags:
                 tags.append(tagSignature)
 
@@ -648,7 +647,9 @@ class ICCProfile:
             if len(tag) < 12:
                 raise ICCProfileInvalidError("Tag table is truncated")
 
-            tagSignature = tag[:4].decode()  # noqa: N806
+            # Tag signatures are 4 arbitrary bytes, use latin-1 so that
+            # private non-ASCII signatures round-trip unchanged
+            tagSignature = tag[:4].decode("latin-1")  # noqa: N806
             if DEBUG:
                 print("tagSignature:", tagSignature)
 
@@ -2291,9 +2292,8 @@ class ICCProfile:
                         ]
                     )
             elif isinstance(tag, ICCProfileTag):
-                info[name] = (
-                    f"'{tag.tagData[:4].decode()}' [{len(tag.tagData):d} Bytes]"
-                )
+                type_signature = tag.tagData[:4].decode("latin-1")
+                info[name] = f"'{type_signature}' [{len(tag.tagData):d} Bytes]"
         return info
 
     def get_rgb_space(
